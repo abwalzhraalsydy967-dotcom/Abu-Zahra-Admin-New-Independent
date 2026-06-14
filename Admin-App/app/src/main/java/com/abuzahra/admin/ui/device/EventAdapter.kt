@@ -57,17 +57,12 @@ class EventAdapter(
             // Status chip
             binding.chipStatus.text = command.displayStatus
             val chipColor = when (command.statusColor) {
-                0 -> com.google.android.material.chip.ChipBackgroundColor(
-                    ContextCompat.getColor(binding.root.context, R.color.success)
-                )
-                1 -> com.google.android.material.chip.ChipBackgroundColor(
-                    ContextCompat.getColor(binding.root.context, R.color.error)
-                )
-                else -> com.google.android.material.chip.ChipBackgroundColor(
-                    ContextCompat.getColor(binding.root.context, R.color.pending_color)
-                )
+                0 -> ContextCompat.getColor(binding.root.context, R.color.success)
+                1 -> ContextCompat.getColor(binding.root.context, R.color.error)
+                else -> ContextCompat.getColor(binding.root.context, R.color.pending_color)
             }
-            binding.chipStatus.chipBackgroundColor = chipColor
+            binding.chipStatus.chipBackgroundColor =
+                android.content.res.ColorStateList.valueOf(chipColor)
 
             // Set text color for the chip
             val textColor = if (command.statusColor == 2) {
