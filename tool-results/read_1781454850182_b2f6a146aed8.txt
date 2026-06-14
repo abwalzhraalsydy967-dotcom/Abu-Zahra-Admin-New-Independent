@@ -1,0 +1,968 @@
+     1→"""
+     2→Abu-Zahra Server - Database Layer (SQLite)
+     3→Handles all data persistence: users, devices, commands, events, sessions, pairing codes, temp files.
+     4→"""
+     5→import sqlite3
+     6→import json
+     7→import time
+     8→import uuid
+     9→import secrets
+    10→import logging
+    11→import asyncio
+    12→from datetime import datetime, timezone, timedelta
+    13→from pathlib import Path
+    14→from contextlib import contextmanager
+    15→
+    16→log = logging.getLogger("db")
+    17→
+    18→DB_PATH = Path(__file__).parent / "data" / "abuzahra.db"
+    19→DATA_DIR = Path(__file__).parent / "data"
+    20→TEMP_FILES_DIR = DATA_DIR / "temp_files"
+    21→
+    22→_db_local = None  # For sync contexts
+    23→_db_lock = None   # asyncio lock for async operations
+    24→
+    25→# ============================================================================
+    26→# INITIALIZATION
+    27→# ============================================================================
+    28→
+    29→def init_db():
+    30→    """Initialize database and create all tables."""
+    31→    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    32→    TEMP_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    33→
+    34→    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    35→    conn.execute("PRAGMA journal_mode=WAL")
+    36→    conn.execute("PRAGMA foreign_keys=ON")
+    37→    conn.row_factory = sqlite3.Row
+    38→
+    39→    cursor = conn.cursor()
+    40→    cursor.executescript("""
+    41→        CREATE TABLE IF NOT EXISTS users (
+    42→            id TEXT PRIMARY KEY,
+    43→            email TEXT UNIQUE NOT NULL,
+    44→            password_hash TEXT NOT NULL,
+    45→            username TEXT NOT NULL DEFAULT '',
+    46→            created_at TEXT NOT NULL,
+    47→            last_login TEXT,
+    48→            is_active INTEGER DEFAULT 1,
+    49→            telegram_chat_id INTEGER,
+    50→            settings TEXT DEFAULT '{}'
+    51→        );
+    52→
+    53→        CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+    54→        CREATE INDEX IF NOT EXISTS idx_users_tg ON users(telegram_chat_id);
+    55→
+    56→        CREATE TABLE IF NOT EXISTS devices (
+    57→            id TEXT PRIMARY KEY,
+    58→            user_id TEXT NOT NULL,
+    59→            name TEXT DEFAULT '',
+    60→            model TEXT DEFAULT '',
+    61→            brand TEXT DEFAULT '',
+    62→            android_version TEXT DEFAULT '',
+    63→            app_version TEXT DEFAULT '',
+    64→            token TEXT DEFAULT '',
+    65→            ip TEXT DEFAULT '',
+    66→            battery_level INTEGER DEFAULT -1,
+    67→            is_charging INTEGER DEFAULT 0,
+    68→            is_active INTEGER DEFAULT 0,
+    69→            last_seen TEXT,
+    70→            created_at TEXT NOT NULL,
+    71→            device_info TEXT DEFAULT '{}',
+    72→            extra TEXT DEFAULT '{}',
+    73→            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    74→        );
+    75→
+    76→        CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+    77→        CREATE INDEX IF NOT EXISTS idx_devices_active ON devices(is_active);
+    78→
+    79→        CREATE TABLE IF NOT EXISTS commands (
+    80→            id TEXT PRIMARY KEY,
+    81→            user_id TEXT NOT NULL,
+    82→            device_id TEXT NOT NULL,
+    83→            command TEXT NOT NULL,
+    84→            params TEXT DEFAULT '{}',
+    85→            status TEXT DEFAULT 'pending',
+    86→            result TEXT,
+    87→            error TEXT,
+    88→            created_at TEXT NOT NULL,
+    89→            executed_at TEXT,
+    90→            completed_at TEXT,
+    91→            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    92→            FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    93→        );
+    94→
+    95→        CREATE INDEX IF NOT EXISTS idx_commands_user ON commands(user_id);
+    96→        CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id);
+    97→        CREATE INDEX IF NOT EXISTS idx_commands_status ON commands(status);
+    98→
+    99→        CREATE TABLE IF NOT EXISTS events (
+   100→            id TEXT PRIMARY KEY,
+   101→            user_id TEXT,
+   102→            device_id TEXT,
+   103→            event_type TEXT NOT NULL,
+   104→            details TEXT DEFAULT '{}',
+   105→            level TEXT DEFAULT 'info',
+   106→            created_at TEXT NOT NULL
+   107→        );
+   108→
+   109→        CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id);
+   110→        CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+   111→
+   112→        CREATE TABLE IF NOT EXISTS sessions (
+   113→            token TEXT PRIMARY KEY,
+   114→            user_id TEXT NOT NULL,
+   115→            username TEXT DEFAULT '',
+   116→            ip TEXT DEFAULT '',
+   117→            user_agent TEXT DEFAULT '',
+   118→            created_at TEXT NOT NULL,
+   119→            expires_at TEXT NOT NULL,
+   120→            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+   121→        );
+   122→
+   123→        CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+   124→        CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+   125→
+   126→        CREATE TABLE IF NOT EXISTS pairing_codes (
+   127→            code TEXT PRIMARY KEY,
+   128→            user_id TEXT NOT NULL,
+   129→            device_name TEXT DEFAULT '',
+   130→            created_at TEXT NOT NULL,
+   131→            expires_at TEXT NOT NULL,
+   132→            used INTEGER DEFAULT 0,
+   133→            used_by_device_id TEXT,
+   134→            used_at TEXT,
+   135→            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+   136→        );
+   137→
+   138→        CREATE INDEX IF NOT EXISTS idx_pairing_user ON pairing_codes(user_id);
+   139→        CREATE INDEX IF NOT EXISTS idx_pairing_expires ON pairing_codes(expires_at);
+   140→
+   141→        CREATE TABLE IF NOT EXISTS temp_files (
+   142→            id TEXT PRIMARY KEY,
+   143→            user_id TEXT NOT NULL,
+   144→            device_id TEXT,
+   145→            file_name TEXT NOT NULL,
+   146→            file_path TEXT NOT NULL,
+   147→            file_type TEXT DEFAULT 'file',
+   148→            file_size INTEGER DEFAULT 0,
+   149→            command_id TEXT,
+   150→            caption TEXT DEFAULT '',
+   151→            created_at TEXT NOT NULL,
+   152→            expires_at TEXT NOT NULL,
+   153→            downloaded INTEGER DEFAULT 0,
+   154→            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+   155→        );
+   156→
+   157→        CREATE INDEX IF NOT EXISTS idx_tempfiles_user ON temp_files(user_id);
+   158→        CREATE INDEX IF NOT EXISTS idx_tempfiles_expires ON temp_files(expires_at);
+   159→
+   160→        CREATE TABLE IF NOT EXISTS link_codes (
+   161→            code TEXT PRIMARY KEY,
+   162→            user_id TEXT NOT NULL,
+   163→            created_at TEXT NOT NULL,
+   164→            used INTEGER DEFAULT 0,
+   165→            device_id TEXT,
+   166→            session_id TEXT,
+   167→            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+   168→        );
+   169→
+   170→        CREATE TABLE IF NOT EXISTS settings (
+   171→            key TEXT PRIMARY KEY,
+   172→            value TEXT NOT NULL,
+   173→            updated_at TEXT
+   174→        );
+   175→    """)
+   176→    conn.commit()
+   177→    conn.close()
+   178→    log.info("Database initialized at %s", DB_PATH)
+   179→
+   180→
+   181→def get_connection():
+   182→    """Get a database connection."""
+   183→    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+   184→    conn.execute("PRAGMA journal_mode=WAL")
+   185→    conn.execute("PRAGMA foreign_keys=ON")
+   186→    conn.row_factory = sqlite3.Row
+   187→    return conn
+   188→
+   189→
+   190→# ============================================================================
+   191→# USER MANAGEMENT
+   192→# ============================================================================
+   193→
+   194→def create_user(email: str, password_hash: str, username: str = "") -> dict:
+   195→    """Create a new user. Returns user dict or None if email exists."""
+   196→    conn = get_connection()
+   197→    try:
+   198→        user_id = str(uuid.uuid4())
+   199→        now = datetime.now(timezone.utc).isoformat()
+   200→        conn.execute(
+   201→            "INSERT INTO users (id, email, password_hash, username, created_at) VALUES (?, ?, ?, ?, ?)",
+   202→            (user_id, email.lower().strip(), password_hash, username, now)
+   203→        )
+   204→        conn.commit()
+   205→        return get_user_by_id(user_id)
+   206→    except sqlite3.IntegrityError:
+   207→        return None
+   208→    finally:
+   209→        conn.close()
+   210→
+   211→
+   212→def get_user_by_id(user_id: str) -> dict:
+   213→    conn = get_connection()
+   214→    row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+   215→    conn.close()
+   216→    return _row_to_dict(row) if row else None
+   217→
+   218→
+   219→def get_user_by_email(email: str) -> dict:
+   220→    conn = get_connection()
+   221→    row = conn.execute("SELECT * FROM users WHERE email = ?", (email.lower().strip(),)).fetchone()
+   222→    conn.close()
+   223→    return _row_to_dict(row) if row else None
+   224→
+   225→
+   226→def get_user_by_telegram(chat_id: int) -> dict:
+   227→    conn = get_connection()
+   228→    row = conn.execute("SELECT * FROM users WHERE telegram_chat_id = ?", (chat_id,)).fetchone()
+   229→    conn.close()
+   230→    return _row_to_dict(row) if row else None
+   231→
+   232→
+   233→def link_telegram(user_id: str, chat_id: int) -> bool:
+   234→    conn = get_connection()
+   235→    try:
+   236→        conn.execute("UPDATE users SET telegram_chat_id = ? WHERE id = ?", (chat_id, user_id))
+   237→        conn.commit()
+   238→        return conn.total_changes > 0
+   239→    finally:
+   240→        conn.close()
+   241→
+   242→
+   243→def unlink_telegram(user_id: str) -> bool:
+   244→    conn = get_connection()
+   245→    try:
+   246→        conn.execute("UPDATE users SET telegram_chat_id = NULL WHERE id = ?", (user_id,))
+   247→        conn.commit()
+   248→        return True
+   249→    finally:
+   250→        conn.close()
+   251→
+   252→
+   253→def update_user_last_login(user_id: str):
+   254→    conn = get_connection()
+   255→    try:
+   256→        conn.execute(
+   257→            "UPDATE users SET last_login = ? WHERE id = ?",
+   258→            (datetime.now(timezone.utc).isoformat(), user_id)
+   259→        )
+   260→        conn.commit()
+   261→    finally:
+   262→        conn.close()
+   263→
+   264→
+   265→def get_all_users() -> list:
+   266→    conn = get_connection()
+   267→    rows = conn.execute("SELECT * FROM users ORDER BY created_at DESC").fetchall()
+   268→    conn.close()
+   269→    return [_row_to_dict(r) for r in rows]
+   270→
+   271→
+   272→def delete_user(user_id: str) -> bool:
+   273→    conn = get_connection()
+   274→    try:
+   275→        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+   276→        conn.commit()
+   277→        return conn.total_changes > 0
+   278→    finally:
+   279→        conn.close()
+   280→
+   281→
+   282→def update_user_settings(user_id: str, settings: dict):
+   283→    conn = get_connection()
+   284→    try:
+   285→        conn.execute(
+   286→            "UPDATE users SET settings = ? WHERE id = ?",
+   287→            (json.dumps(settings), user_id)
+   288→        )
+   289→        conn.commit()
+   290→    finally:
+   291→        conn.close()
+   292→
+   293→
+   294→# ============================================================================
+   295→# SESSION MANAGEMENT
+   296→# ============================================================================
+   297→
+   298→def create_session(user_id: str, username: str = "", ip: str = "", ua: str = "", hours: int = 24) -> dict:
+   299→    """Create a new session. Returns session dict."""
+   300→    conn = get_connection()
+   301→    try:
+   302→        token = secrets.token_urlsafe(48)
+   303→        now = datetime.now(timezone.utc)
+   304→        expires = now + timedelta(hours=hours)
+   305→
+   306→        conn.execute(
+   307→            "INSERT INTO sessions (token, user_id, username, ip, user_agent, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+   308→            (token, user_id, username, ip, ua, now.isoformat(), expires.isoformat())
+   309→        )
+   310→        conn.commit()
+   311→        return {
+   312→            "token": token,
+   313→            "user_id": user_id,
+   314→            "username": username,
+   315→            "created_at": now.isoformat(),
+   316→            "expires_at": expires.isoformat(),
+   317→        }
+   318→    finally:
+   319→        conn.close()
+   320→
+   321→
+   322→def validate_session(token: str) -> dict:
+   323→    """Validate session token. Returns session dict with user info or None."""
+   324→    if not token:
+   325→        return None
+   326→    conn = get_connection()
+   327→    try:
+   328→        row = conn.execute(
+   329→            """SELECT s.*, u.email, u.username as user_username, u.telegram_chat_id
+   330→               FROM sessions s JOIN users u ON s.user_id = u.id
+   331→               WHERE s.token = ? AND s.expires_at > ?""",
+   332→            (token, datetime.now(timezone.utc).isoformat())
+   333→        ).fetchone()
+   334→        if not row:
+   335→            return None
+   336→        result = _row_to_dict(row)
+   337→        return result
+   338→    finally:
+   339→        conn.close()
+   340→
+   341→
+   342→def delete_session(token: str):
+   343→    conn = get_connection()
+   344→    try:
+   345→        conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+   346→        conn.commit()
+   347→    finally:
+   348→        conn.close()
+   349→
+   350→
+   351→def cleanup_expired_sessions():
+   352→    conn = get_connection()
+   353→    try:
+   354→        now = datetime.now(timezone.utc).isoformat()
+   355→        conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+   356→        conn.commit()
+   357→    finally:
+   358→        conn.close()
+   359→
+   360→
+   361→# ============================================================================
+   362→# DEVICE MANAGEMENT
+   363→# ============================================================================
+   364→
+   365→def add_device(device_id: str, user_id: str, device_data: dict) -> dict:
+   366→    """Add or update a device for a user."""
+   367→    conn = get_connection()
+   368→    try:
+   369→        now = datetime.now(timezone.utc).isoformat()
+   370→        existing = conn.execute("SELECT id FROM devices WHERE id = ?", (device_id,)).fetchone()
+   371→
+   372→        device_info = json.dumps({
+   373→            k: v for k, v in device_data.items()
+   374→            if k not in ('id', 'user_id', 'name', 'model', 'brand', 'android_version',
+   375→                         'app_version', 'token', 'ip', 'battery_level', 'is_charging',
+   376→                         'is_active', 'last_seen', 'created_at')
+   377→        })
+   378→
+   379→        if existing:
+   380→            conn.execute("""
+   381→                UPDATE devices SET
+   382→                    name = COALESCE(?, name),
+   383→                    model = COALESCE(?, model),
+   384→                    brand = COALESCE(?, brand),
+   385→                    android_version = COALESCE(?, android_version),
+   386→                    app_version = COALESCE(?, app_version),
+   387→                    token = COALESCE(?, token),
+   388→                    ip = COALESCE(?, ip),
+   389→                    battery_level = COALESCE(?, battery_level),
+   390→                    is_charging = COALESCE(?, is_charging),
+   391→                    is_active = 1,
+   392→                    last_seen = ?,
+   393→                    device_info = ?
+   394→                WHERE id = ? AND user_id = ?
+   395→            """, (
+   396→                device_data.get('name'), device_data.get('model'), device_data.get('brand'),
+   397→                device_data.get('android_version'), device_data.get('app_version'),
+   398→                device_data.get('token'), device_data.get('ip'),
+   399→                device_data.get('battery_level'), device_data.get('is_charging', 0),
+   400→                now, device_info, device_id, user_id
+   401→            ))
+   402→        else:
+   403→            conn.execute("""
+   404→                INSERT INTO devices (id, user_id, name, model, brand, android_version, app_version,
+   405→                    token, ip, battery_level, is_charging, is_active, last_seen, created_at, device_info)
+   406→                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+   407→            """, (
+   408→                device_id, user_id,
+   409→                device_data.get('name', ''), device_data.get('model', ''),
+   410→                device_data.get('brand', ''), device_data.get('android_version', ''),
+   411→                device_data.get('app_version', ''), device_data.get('token', ''),
+   412→                device_data.get('ip', ''), device_data.get('battery_level', -1),
+   413→                device_data.get('is_charging', 0), now, now, device_info
+   414→            ))
+   415→        conn.commit()
+   416→        return get_device(device_id, user_id)
+   417→    finally:
+   418→        conn.close()
+   419→
+   420→
+   421→def get_device(device_id: str, user_id: str = None) -> dict:
+   422→    conn = get_connection()
+   423→    if user_id:
+   424→        row = conn.execute("SELECT * FROM devices WHERE id = ? AND user_id = ?", (device_id, user_id)).fetchone()
+   425→    else:
+   426→        row = conn.execute("SELECT * FROM devices WHERE id = ?", (device_id,)).fetchone()
+   427→    conn.close()
+   428→    return _row_to_dict(row) if row else None
+   429→
+   430→
+   431→def get_device_by_token(device_id: str, token: str) -> dict:
+   432→    conn = get_connection()
+   433→    row = conn.execute("SELECT * FROM devices WHERE id = ? AND token = ?", (device_id, token)).fetchone()
+   434→    conn.close()
+   435→    return _row_to_dict(row) if row else None
+   436→
+   437→
+   438→def get_user_devices(user_id: str) -> list:
+   439→    conn = get_connection()
+   440→    rows = conn.execute(
+   441→        "SELECT * FROM devices WHERE user_id = ? ORDER BY last_seen DESC", (user_id,)
+   442→    ).fetchall()
+   443→    conn.close()
+   444→    return [_row_to_dict(r) for r in rows]
+   445→
+   446→
+   447→def get_all_devices() -> list:
+   448→    conn = get_connection()
+   449→    rows = conn.execute("SELECT * FROM devices ORDER BY last_seen DESC").fetchall()
+   450→    conn.close()
+   451→    return [_row_to_dict(r) for r in rows]
+   452→
+   453→
+   454→def update_device(device_id: str, updates: dict, user_id: str = None) -> dict:
+   455→    conn = get_connection()
+   456→    try:
+   457→        allowed = {'name', 'model', 'brand', 'android_version', 'app_version', 'token',
+   458→                   'ip', 'battery_level', 'is_charging', 'is_active', 'last_seen',
+   459→                   'device_info', 'extra', 'streaming', 'stream_id'}
+   460→
+   461→        set_parts = []
+   462→        values = []
+   463→        for k, v in updates.items():
+   464→            if k in allowed:
+   465→                if k in ('device_info', 'extra'):
+   466→                    v = json.dumps(v) if isinstance(v, dict) else v
+   467→                set_parts.append(f"{k} = ?")
+   468→                values.append(v)
+   469→
+   470→        if not set_parts:
+   471→            return get_device(device_id, user_id)
+   472→
+   473→        set_parts.append("last_seen = ?")
+   474→        values.append(datetime.now(timezone.utc).isoformat())
+   475→        values.append(device_id)
+   476→
+   477→        if user_id:
+   478→            values.append(user_id)
+   479→            row = conn.execute(
+   480→                f"UPDATE devices SET {', '.join(set_parts)} WHERE id = ? AND user_id = ?",
+   481→                values
+   482→            ).fetchone()
+   483→        else:
+   484→            row = conn.execute(
+   485→                f"UPDATE devices SET {', '.join(set_parts)} WHERE id = ?",
+   486→                values
+   487→            ).fetchone()
+   488→
+   489→        conn.commit()
+   490→        return get_device(device_id, user_id)
+   491→    finally:
+   492→        conn.close()
+   493→
+   494→
+   495→def remove_device(device_id: str, user_id: str = None) -> bool:
+   496→    conn = get_connection()
+   497→    try:
+   498→        if user_id:
+   499→            conn.execute("DELETE FROM devices WHERE id = ? AND user_id = ?", (device_id, user_id))
+   500→        else:
+   501→            conn.execute("DELETE FROM devices WHERE id = ?", (device_id,))
+   502→        conn.commit()
+   503→        return conn.total_changes > 0
+   504→    finally:
+   505→        conn.close()
+   506→
+   507→
+   508→def mark_device_offline(device_id: str):
+   509→    conn = get_connection()
+   510→    try:
+   511→        conn.execute("UPDATE devices SET is_active = 0 WHERE id = ?", (device_id,))
+   512→        conn.commit()
+   513→    finally:
+   514→        conn.close()
+   515→
+   516→
+   517→# ============================================================================
+   518→# COMMAND MANAGEMENT
+   519→# ============================================================================
+   520→
+   521→def queue_command(command_id: str, user_id: str, device_id: str, command: str, params: dict = None) -> dict:
+   522→    conn = get_connection()
+   523→    try:
+   524→        now = datetime.now(timezone.utc).isoformat()
+   525→        conn.execute("""
+   526→            INSERT INTO commands (id, user_id, device_id, command, params, status, created_at)
+   527→            VALUES (?, ?, ?, ?, ?, 'pending', ?)
+   528→        """, (command_id, user_id, device_id, command, json.dumps(params or {}), now))
+   529→        conn.commit()
+   530→        return get_command(command_id)
+   531→    finally:
+   532→        conn.close()
+   533→
+   534→
+   535→def get_command(command_id: str) -> dict:
+   536→    conn = get_connection()
+   537→    row = conn.execute("SELECT * FROM commands WHERE id = ?", (command_id,)).fetchone()
+   538→    conn.close()
+   539→    if not row:
+   540→        return None
+   541→    result = _row_to_dict(row)
+   542→    if result.get('params'):
+   543→        try:
+   544→            result['params'] = json.loads(result['params'])
+   545→        except:
+   546→            pass
+   547→    if result.get('result'):
+   548→        try:
+   549→            result['result'] = json.loads(result['result'])
+   550→        except:
+   551→            pass
+   552→    return result
+   553→
+   554→
+   555→def get_pending_commands(device_id: str) -> list:
+   556→    conn = get_connection()
+   557→    rows = conn.execute(
+   558→        "SELECT * FROM commands WHERE device_id = ? AND status = 'pending' ORDER BY created_at ASC",
+   559→        (device_id,)
+   560→    ).fetchall()
+   561→    conn.close()
+   562→    results = []
+   563→    for r in rows:
+   564→        d = _row_to_dict(r)
+   565→        if d.get('params'):
+   566→            try: d['params'] = json.loads(d['params'])
+   567→            except: pass
+   568→        results.append(d)
+   569→    return results
+   570→
+   571→
+   572→def update_command_status(command_id: str, status: str, result=None, error=None):
+   573→    conn = get_connection()
+   574→    try:
+   575→        now = datetime.now(timezone.utc).isoformat()
+   576→        if status in ('completed', 'failed', 'error'):
+   577→            conn.execute("""
+   578→                UPDATE commands SET status = ?, result = ?, error = ?, completed_at = ?
+   579→                WHERE id = ?
+   580→            """, (status, json.dumps(result) if result and isinstance(result, (dict, list)) else (result if isinstance(result, str) else json.dumps(result)),
+   581→                  error, now, command_id))
+   582→        elif status == 'executing':
+   583→            conn.execute("""
+   584→                UPDATE commands SET status = 'executing', executed_at = ? WHERE id = ?
+   585→            """, (now, command_id))
+   586→        conn.commit()
+   587→    finally:
+   588→        conn.close()
+   589→
+   590→
+   591→def get_user_commands(user_id: str, limit: int = 100) -> list:
+   592→    conn = get_connection()
+   593→    rows = conn.execute(
+   594→        "SELECT * FROM commands WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+   595→        (user_id, limit)
+   596→    ).fetchall()
+   597→    conn.close()
+   598→    results = []
+   599→    for r in rows:
+   600→        d = _row_to_dict(r)
+   601→        try: d['params'] = json.loads(d.get('params', '{}'))
+   602→        except: pass
+   603→        try: d['result'] = json.loads(d.get('result', 'null'))
+   604→        except: pass
+   605→        results.append(d)
+   606→    return results
+   607→
+   608→
+   609→def get_device_commands(device_id: str, user_id: str = None, limit: int = 100) -> list:
+   610→    conn = get_connection()
+   611→    if user_id:
+   612→        rows = conn.execute(
+   613→            "SELECT * FROM commands WHERE device_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT ?",
+   614→            (device_id, user_id, limit)
+   615→        ).fetchall()
+   616→    else:
+   617→        rows = conn.execute(
+   618→            "SELECT * FROM commands WHERE device_id = ? ORDER BY created_at DESC LIMIT ?",
+   619→            (device_id, limit)
+   620→        ).fetchall()
+   621→    conn.close()
+   622→    results = []
+   623→    for r in rows:
+   624→        d = _row_to_dict(r)
+   625→        try: d['params'] = json.loads(d.get('params', '{}'))
+   626→        except: pass
+   627→        results.append(d)
+   628→    return results
+   629→
+   630→
+   631→# ============================================================================
+   632→# PAIRING CODES
+   633→# ============================================================================
+   634→
+   635→def generate_pairing_code(user_id: str, device_name: str = "", expiry_minutes: int = 10) -> dict:
+   636→    """Generate a temporary pairing code."""
+   637→    conn = get_connection()
+   638→    try:
+   639→        # Clean expired codes first
+   640→        now = datetime.now(timezone.utc).isoformat()
+   641→        conn.execute("DELETE FROM pairing_codes WHERE expires_at < ? AND used = 0", (now,))
+   642→
+   643→        code = secrets.token_urlsafe(4).upper()[:6]
+   644→        created = datetime.now(timezone.utc)
+   645→        expires = created + timedelta(minutes=expiry_minutes)
+   646→
+   647→        conn.execute("""
+   648→            INSERT INTO pairing_codes (code, user_id, device_name, created_at, expires_at)
+   649→            VALUES (?, ?, ?, ?, ?)
+   650→        """, (code, user_id, device_name, created.isoformat(), expires.isoformat()))
+   651→        conn.commit()
+   652→
+   653→        return {
+   654→            "code": code,
+   655→            "user_id": user_id,
+   656→            "device_name": device_name,
+   657→            "created_at": created.isoformat(),
+   658→            "expires_at": expires.isoformat(),
+   659→        }
+   660→    finally:
+   661→        conn.close()
+   662→
+   663→
+   664→def verify_pairing_code(code: str) -> dict:
+   665→    """Verify a pairing code. Returns dict with ok, user_id, or error."""
+   666→    conn = get_connection()
+   667→    try:
+   668→        now = datetime.now(timezone.utc).isoformat()
+   669→        row = conn.execute(
+   670→            "SELECT * FROM pairing_codes WHERE code = ? AND used = 0 AND expires_at > ?",
+   671→            (code, now)
+   672→        ).fetchone()
+   673→        if not row:
+   674→            return {"ok": False, "error": "Invalid or expired code"}
+   675→        entry = _row_to_dict(row)
+   676→        return {"ok": True, "code_entry": entry}
+   677→    finally:
+   678→        conn.close()
+   679→
+   680→
+   681→def consume_pairing_code(code: str, device_id: str) -> bool:
+   682→    """Mark a pairing code as used and link device to user."""
+   683→    conn = get_connection()
+   684→    try:
+   685→        now = datetime.now(timezone.utc).isoformat()
+   686→        row = conn.execute(
+   687→            "SELECT user_id FROM pairing_codes WHERE code = ? AND used = 0",
+   688→            (code,)
+   689→        ).fetchone()
+   690→        if not row:
+   691→            return False
+   692→
+   693→        user_id = row['user_id']
+   694→        conn.execute(
+   695→            "UPDATE pairing_codes SET used = 1, used_by_device_id = ?, used_at = ? WHERE code = ?",
+   696→            (device_id, now, code)
+   697→        )
+   698→
+   699→        # Update device's user_id
+   700→        conn.execute("UPDATE devices SET user_id = ? WHERE id = ?", (user_id, device_id))
+   701→
+   702→        conn.commit()
+   703→        return True
+   704→    finally:
+   705→        conn.close()
+   706→
+   707→
+   708→# ============================================================================
+   709→# EVENT LOGGING
+   710→# ============================================================================
+   711→
+   712→def add_event(event_type: str, details: dict = None, user_id: str = None, device_id: str = None, level: str = "info"):
+   713→    conn = get_connection()
+   714→    try:
+   715→        event_id = str(uuid.uuid4())
+   716→        conn.execute("""
+   717→            INSERT INTO events (id, user_id, device_id, event_type, details, level, created_at)
+   718→            VALUES (?, ?, ?, ?, ?, ?, ?)
+   719→        """, (event_id, user_id, device_id, event_type,
+   720→              json.dumps(details or {}, ensure_ascii=False), level,
+   721→              datetime.now(timezone.utc).isoformat()))
+   722→        conn.commit()
+   723→    finally:
+   724→        conn.close()
+   725→
+   726→
+   727→def get_user_events(user_id: str, limit: int = 200) -> list:
+   728→    conn = get_connection()
+   729→    rows = conn.execute(
+   730→        "SELECT * FROM events WHERE user_id = ? OR user_id IS NULL ORDER BY created_at DESC LIMIT ?",
+   731→        (user_id, limit)
+   732→    ).fetchall()
+   733→    conn.close()
+   734→    results = []
+   735→    for r in rows:
+   736→        d = _row_to_dict(r)
+   737→        try: d['details'] = json.loads(d.get('details', '{}'))
+   738→        except: pass
+   739→        results.append(d)
+   740→    return results
+   741→
+   742→
+   743→def get_all_events(limit: int = 200) -> list:
+   744→    conn = get_connection()
+   745→    rows = conn.execute(
+   746→        "SELECT * FROM events ORDER BY created_at DESC LIMIT ?", (limit,)
+   747→    ).fetchall()
+   748→    conn.close()
+   749→    results = []
+   750→    for r in rows:
+   751→        d = _row_to_dict(r)
+   752→        try: d['details'] = json.loads(d.get('details', '{}'))
+   753→        except: pass
+   754→        results.append(d)
+   755→    return results
+   756→
+   757→
+   758→# ============================================================================
+   759→# TEMPORARY FILE STORAGE
+   760→# ============================================================================
+   761→
+   762→def register_temp_file(file_path: str, file_name: str, user_id: str, device_id: str = None,
+   763→                       file_type: str = "file", file_size: int = 0, command_id: str = None,
+   764→                       caption: str = "", expiry_minutes: int = 30) -> dict:
+   765→    """Register a temporary file. Returns file record."""
+   766→    conn = get_connection()
+   767→    try:
+   768→        file_id = str(uuid.uuid4())
+   769→        now = datetime.now(timezone.utc)
+   770→        expires = now + timedelta(minutes=expiry_minutes)
+   771→
+   772→        conn.execute("""
+   773→            INSERT INTO temp_files (id, user_id, device_id, file_name, file_path, file_type,
+   774→                file_size, command_id, caption, created_at, expires_at)
+   775→            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+   776→        """, (file_id, user_id, device_id, file_name, str(file_path), file_type,
+   777→              file_size, command_id, caption, now.isoformat(), expires.isoformat()))
+   778→        conn.commit()
+   779→
+   780→        return {
+   781→            "id": file_id,
+   782→            "file_name": file_name,
+   783→            "file_type": file_type,
+   784→            "file_size": file_size,
+   785→            "expires_at": expires.isoformat(),
+   786→        }
+   787→    finally:
+   788→        conn.close()
+   789→
+   790→
+   791→def get_temp_file(file_id: str, user_id: str = None) -> dict:
+   792→    conn = get_connection()
+   793→    if user_id:
+   794→        row = conn.execute(
+   795→            "SELECT * FROM temp_files WHERE id = ? AND user_id = ? AND expires_at > ?",
+   796→            (file_id, user_id, datetime.now(timezone.utc).isoformat())
+   797→        ).fetchone()
+   798→    else:
+   799→        row = conn.execute(
+   800→            "SELECT * FROM temp_files WHERE id = ? AND expires_at > ?",
+   801→            (file_id, datetime.now(timezone.utc).isoformat())
+   802→        ).fetchone()
+   803→    conn.close()
+   804→    return _row_to_dict(row) if row else None
+   805→
+   806→
+   807→def get_user_temp_files(user_id: str) -> list:
+   808→    conn = get_connection()
+   809→    now = datetime.now(timezone.utc).isoformat()
+   810→    rows = conn.execute(
+   811→        "SELECT * FROM temp_files WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC",
+   812→        (user_id, now)
+   813→    ).fetchall()
+   814→    conn.close()
+   815→    return [_row_to_dict(r) for r in rows]
+   816→
+   817→
+   818→def mark_file_downloaded(file_id: str):
+   819→    conn = get_connection()
+   820→    try:
+   821→        conn.execute("UPDATE temp_files SET downloaded = 1 WHERE id = ?", (file_id,))
+   822→        conn.commit()
+   823→    finally:
+   824→        conn.close()
+   825→
+   826→
+   827→def cleanup_expired_files():
+   828→    """Remove expired temporary files from disk and database."""
+   829→    import os
+   830→    conn = get_connection()
+   831→    try:
+   832→        now = datetime.now(timezone.utc).isoformat()
+   833→        rows = conn.execute(
+   834→            "SELECT id, file_path FROM temp_files WHERE expires_at < ?"
+   835→        ).fetchall()
+   836→
+   837→        removed_count = 0
+   838→        for row in rows:
+   839→            file_path = row['file_path']
+   840→            if file_path and os.path.exists(file_path):
+   841→                try:
+   842→                    os.remove(file_path)
+   843→                    removed_count += 1
+   844→                except Exception as e:
+   845→                    log.warning("Failed to delete temp file %s: %s", file_path, e)
+   846→
+   847→        conn.execute("DELETE FROM temp_files WHERE expires_at < ?", (now,))
+   848→        conn.commit()
+   849→        return removed_count
+   850→    finally:
+   851→        conn.close()
+   852→
+   853→
+   854→# ============================================================================
+   855→# SETTINGS (Server-wide)
+   856→# ============================================================================
+   857→
+   858→def get_setting(key: str, default=None):
+   859→    conn = get_connection()
+   860→    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+   861→    conn.close()
+   862→    if row:
+   863→        try:
+   864→            return json.loads(row['value'])
+   865→        except:
+   866→            return row['value']
+   867→    return default
+   868→
+   869→
+   870→def set_setting(key: str, value):
+   871→    conn = get_connection()
+   872→    try:
+   873→        now = datetime.now(timezone.utc).isoformat()
+   874→        conn.execute("""
+   875→            INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+   876→            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+   877→        """, (key, json.dumps(value) if not isinstance(value, str) else value, now))
+   878→        conn.commit()
+   879→    finally:
+   880→        conn.close()
+   881→
+   882→
+   883→# ============================================================================
+   884→# STATS
+   885→# ============================================================================
+   886→
+   887→def get_stats(user_id: str = None) -> dict:
+   888→    conn = get_connection()
+   889→    if user_id:
+   890→        devices = conn.execute("SELECT COUNT(*) as c FROM devices WHERE user_id = ?", (user_id,)).fetchone()['c']
+   891→        online = conn.execute("SELECT COUNT(*) as c FROM devices WHERE user_id = ? AND is_active = 1", (user_id,)).fetchone()['c']
+   892→        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+   893→        cmds = conn.execute(
+   894→            "SELECT COUNT(*) as c FROM commands WHERE user_id = ? AND created_at LIKE ?",
+   895→            (user_id, f"{today}%")
+   896→        ).fetchone()['c']
+   897→        evts = conn.execute(
+   898→            "SELECT COUNT(*) as c FROM events WHERE (user_id = ? OR user_id IS NULL) AND created_at LIKE ?",
+   899→            (user_id, f"{today}%")
+   900→        ).fetchone()['c']
+   901→    else:
+   902→        devices = conn.execute("SELECT COUNT(*) as c FROM devices").fetchone()['c']
+   903→        online = conn.execute("SELECT COUNT(*) as c FROM devices WHERE is_active = 1").fetchone()['c']
+   904→        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+   905→        cmds = conn.execute("SELECT COUNT(*) as c FROM commands WHERE created_at LIKE ?", (f"{today}%",)).fetchone()['c']
+   906→        evts = conn.execute("SELECT COUNT(*) as c FROM events WHERE created_at LIKE ?", (f"{today}%",)).fetchone()['c']
+   907→    conn.close()
+   908→
+   909→    return {
+   910→        "devices_count": devices,
+   911→        "online_count": online,
+   912→        "offline_count": max(0, devices - online),
+   913→        "commands_today": cmds,
+   914→        "events_today": evts,
+   915→    }
+   916→
+   917→
+   918→# ============================================================================
+   919→# MIGRATION: Import existing JSON data
+   920→# ============================================================================
+   921→
+   922→def migrate_from_json(devices_file, commands_file, events_file, settings_file, sessions_file):
+   923→    """Migrate data from old JSON files to SQLite."""
+   924→    import os
+   925→
+   926→    # Migrate devices (assign to first user or create default admin)
+   927→    if os.path.exists(devices_file):
+   928→        with open(devices_file) as f:
+   929→            devices = json.load(f)
+   930→        if devices:
+   931→            # Find or create admin user
+   932→            admin = get_user_by_email("admin@abuzahra.com")
+   933→            if not admin:
+   934→                import hashlib
+   935→                pw_hash = hashlib.sha256("admin".encode()).hexdigest()
+   936→                admin = create_user("admin@abuzahra.com", pw_hash, "admin")
+   937→            if admin:
+   938→                for d in devices:
+   939→                    add_device(d.get('id', str(uuid.uuid4())), admin['id'], d)
+   940→                log.info("Migrated %d devices to user %s", len(devices), admin['email'])
+   941→
+   942→    # Migrate settings
+   943→    if os.path.exists(settings_file):
+   944→        with open(settings_file) as f:
+   945→            settings = json.load(f)
+   946→        for k, v in settings.items():
+   947→            set_setting(k, v)
+   948→        log.info("Migrated %d settings", len(settings))
+   949→
+   950→    log.info("JSON migration complete")
+   951→
+   952→
+   953→# ============================================================================
+   954→# UTILITY
+   955→# ============================================================================
+   956→
+   957→def _row_to_dict(row) -> dict:
+   958→    if row is None:
+   959→        return None
+   960→    d = dict(row)
+   961→    # Parse JSON fields
+   962→    for field in ('device_info', 'extra', 'settings', 'details', 'params', 'result'):
+   963→        if field in d and isinstance(d[field], str):
+   964→            try:
+   965→                d[field] = json.loads(d[field])
+   966→            except:
+   967→                pass
+   968→    return d
