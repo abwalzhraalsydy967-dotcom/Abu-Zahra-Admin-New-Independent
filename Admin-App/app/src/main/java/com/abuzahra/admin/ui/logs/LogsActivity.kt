@@ -1,74 +1,160 @@
 package com.abuzahra.admin.ui.logs
 
-import androidx.lifecycle.MutableLiveData
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
+import android.content.Intent
+import android.os.Bundle
+import android.view.View
+import androidx.activity.viewModels
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.widget.doOnTextChanged
+import androidx.recyclerview.widget.LinearLayoutManager
+import com.abuzahra.admin.R
 import com.abuzahra.admin.data.api.Result
-import com.abuzahra.admin.data.model.Event
+import com.abuzahra.admin.databinding.ActivityLogsBinding
+import com.abuzahra.admin.ui.login.LoginActivity
 import com.abuzahra.admin.util.Preferences
-import kotlinx.coroutines.launch
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.snackbar.Snackbar
 
-class LogsViewModel(private val preferences: Preferences) : ViewModel() {
+class LogsActivity : AppCompatActivity() {
 
-    private val _events = MutableLiveData<Result<List<Event>>>()
-    val events: MutableLiveData<Result<List<Event>>> = _events
+    private lateinit var binding: ActivityLogsBinding
+    private val viewModel: LogsViewModel by viewModels {
+        LogsViewModelFactory(Preferences.getInstance(this))
+    }
 
-    private val _searchQuery = MutableLiveData("")
-    private val _filterType = MutableLiveData(FilterType.ALL)
-
-    private var allEvents: List<Event> = emptyList()
-
-    enum class FilterType { ALL, CONNECTION, COMMAND, ALERT }
-
-    fun loadEvents() {
-        viewModelScope.launch {
-            try {
-                val api = preferences.getApiService()
-                val eventList = api.getEvents()
-                allEvents = eventList
-                applyFilters()
-            } catch (e: retrofit2.HttpException) {
-                if (e.code() == 401) {
-                    _events.postValue(Result.Error("انتهت صلاحية الجلسة", 401))
-                } else {
-                    _events.postValue(Result.Error("خطأ: ${e.code()}"))
+    private val logAdapter: LogAdapter by lazy {
+        LogAdapter { event ->
+            // Show event details
+            val message = buildString {
+                append(event.displayEvent)
+                if (event.deviceName.isNotEmpty()) {
+                    append("\n\nالجهاز: ${event.deviceName}")
                 }
-            } catch (e: Exception) {
-                _events.postValue(Result.Error(e.message ?: "خطأ في الاتصال"))
+                event.details?.let { append("\n\nالتفاصيل: $it") }
+                append("\n\nالوقت: ${event.relativeTime}")
+            }
+            MaterialAlertDialogBuilder(this@LogsActivity)
+                .setTitle("تفاصيل الحدث")
+                .setMessage(message)
+                .setPositiveButton(R.string.ok, null)
+                .show()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityLogsBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        setupToolbar()
+        setupRecyclerView()
+        setupSearch()
+        setupFilters()
+        setupSwipeRefresh()
+        observeViewModel()
+        viewModel.loadEvents()
+    }
+
+    private fun setupToolbar() {
+        setSupportActionBar(binding.toolbar)
+        supportActionBar?.title = getString(R.string.logs)
+        supportActionBar?.setDisplayHomeAsUpEnabled(true)
+        binding.toolbar.setNavigationOnClickListener { finish() }
+    }
+
+    private fun setupRecyclerView() {
+        binding.rvLogs.apply {
+            layoutManager = LinearLayoutManager(this@LogsActivity)
+            adapter = logAdapter
+            setHasFixedSize(false)
+        }
+    }
+
+    private fun setupSearch() {
+        binding.etSearch.doOnTextChanged { text, _, _, _ ->
+            viewModel.setSearchQuery(text.toString().trim())
+        }
+    }
+
+    private fun setupFilters() {
+        binding.chipAllEvents.setOnClickListener {
+            viewModel.setFilter(LogsViewModel.FilterType.ALL)
+        }
+        binding.chipConnection.setOnClickListener {
+            viewModel.setFilter(LogsViewModel.FilterType.CONNECTION)
+        }
+        binding.chipCommand.setOnClickListener {
+            viewModel.setFilter(LogsViewModel.FilterType.COMMAND)
+        }
+        binding.chipAlert.setOnClickListener {
+            viewModel.setFilter(LogsViewModel.FilterType.ALERT)
+        }
+    }
+
+    private fun setupSwipeRefresh() {
+        binding.swipeRefresh.setOnRefreshListener {
+            viewModel.loadEvents()
+        }
+    }
+
+    private fun observeViewModel() {
+        viewModel.events.observe(this) { result ->
+            binding.swipeRefresh.isRefreshing = false
+            binding.loadingOverlay.visibility = View.GONE
+
+            when (result) {
+                is Result.Loading -> {
+                    binding.loadingOverlay.visibility = View.VISIBLE
+                }
+                is Result.Success -> {
+                    val events = result.data
+                    logAdapter.submitList(events)
+                    updateEmptyState(events.isEmpty())
+                }
+                is Result.Error -> {
+                    updateEmptyState(true)
+                    if (result.code == 401) {
+                        showSessionExpired()
+                    } else {
+                        Snackbar.make(
+                            binding.coordinator,
+                            result.message,
+                            Snackbar.LENGTH_LONG
+                        ).setAction(R.string.retry) { viewModel.loadEvents() }.show()
+                    }
+                }
             }
         }
     }
 
-    fun setSearchQuery(query: String) {
-        _searchQuery.value = query
-        applyFilters()
+    private fun updateEmptyState(isEmpty: Boolean) {
+        binding.emptyState.visibility = if (isEmpty) View.VISIBLE else View.GONE
+        binding.rvLogs.visibility = if (isEmpty) View.GONE else View.VISIBLE
     }
 
-    fun setFilter(type: FilterType) {
-        _filterType.value = type
-        applyFilters()
-    }
-
-    private fun applyFilters() {
-        val query = _searchQuery.value.orEmpty().lowercase()
-        val filter = _filterType.value ?: FilterType.ALL
-
-        val filtered = allEvents.filter { event ->
-            val matchesSearch = query.isBlank() ||
-                    event.displayEvent.lowercase().contains(query) ||
-                    event.deviceName.lowercase().contains(query) ||
-                    event.details?.lowercase()?.contains(query) == true
-
-            val matchesFilter = when (filter) {
-                FilterType.ALL -> true
-                FilterType.CONNECTION -> event.eventTypeCategory == "اتصال"
-                FilterType.COMMAND -> event.eventTypeCategory == "أوامر"
-                FilterType.ALERT -> event.eventTypeCategory == "تنبيهات"
+    private fun showSessionExpired() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.session_expired)
+            .setMessage("يرجى تسجيل الدخول مرة أخرى")
+            .setPositiveButton(R.string.ok) { _, _ ->
+                Preferences.getInstance(this).clear()
+                startActivity(Intent(this, LoginActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                })
+                finish()
             }
+            .setCancelable(false)
+            .show()
+    }
+}
 
-            matchesSearch && matchesFilter
+class LogsViewModelFactory(private val preferences: Preferences) :
+    androidx.lifecycle.ViewModelProvider.Factory {
+    override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
+        if (modelClass.isAssignableFrom(LogsViewModel::class.java)) {
+            @Suppress("UNCHECKED_CAST")
+            return LogsViewModel(preferences) as T
         }
-
-        _events.value = Result.Success(filtered)
+        throw IllegalArgumentException("Unknown ViewModel class")
     }
 }
