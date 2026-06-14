@@ -208,7 +208,7 @@ class ApiClient private constructor() {
 
     companion object {
 
-        private val gson = com.google.gson.GsonBuilder()
+        internal val gson = com.google.gson.GsonBuilder()
             .setLenient()
             .create()
 

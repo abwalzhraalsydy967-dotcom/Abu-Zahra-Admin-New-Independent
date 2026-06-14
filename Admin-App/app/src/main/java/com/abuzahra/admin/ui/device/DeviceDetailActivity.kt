@@ -11,6 +11,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.abuzahra.admin.R
 import com.abuzahra.admin.data.api.Result
 import com.abuzahra.admin.data.model.CommandDefinitions
+import com.abuzahra.admin.data.model.Command
 import com.abuzahra.admin.data.model.Device
 import com.abuzahra.admin.data.model.Event
 import com.abuzahra.admin.databinding.ActivityDeviceDetailBinding
@@ -150,6 +151,9 @@ class DeviceDetailActivity : AppCompatActivity() {
                         CommandDefinitions.Category.FILES -> binding.chipCatFiles.id
                         CommandDefinitions.Category.SECURITY -> binding.chipCatSecurity.id
                         CommandDefinitions.Category.MONITOR -> binding.chipCatMonitor.id
+                        CommandDefinitions.Category.SOCIAL -> -1
+                        CommandDefinitions.Category.APPS -> -1
+                        CommandDefinitions.Category.STREAMING -> -1
                     }
                     val chipView = binding.chipCommandCategory.findViewById<Chip>(id)
                     chipView?.isChecked = (c == category)
