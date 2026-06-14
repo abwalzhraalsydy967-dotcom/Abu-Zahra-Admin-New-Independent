@@ -35,7 +35,7 @@ class LogAdapter(
             binding.root.setOnClickListener {
                 val pos = bindingAdapterPosition
                 if (pos != RecyclerView.NO_POSITION && onItemClick != null) {
-                    onItemClick(getItem(pos))
+                    onItemClick?.invoke(getItem(pos))
                 }
             }
         }
